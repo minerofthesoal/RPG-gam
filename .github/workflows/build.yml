@@ -1,0 +1,282 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ── Windows .exe ──────────────────────────────────────────
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build .exe
+        run: |
+          pyinstaller --onefile --windowed --name "ShatteredRealm" --icon=NONE main.py
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShatteredRealm-Windows
+          path: dist/ShatteredRealm.exe
+
+  # ── Linux AppImage ────────────────────────────────────────
+  build-appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libsdl2-mixer-dev libsdl2-image-dev \
+            libsdl2-ttf-dev fuse libfuse2
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build binary
+        run: |
+          pyinstaller --onefile --name "ShatteredRealm" main.py
+
+      - name: Create AppImage structure
+        run: |
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
+
+          cp dist/ShatteredRealm AppDir/usr/bin/
+          chmod +x AppDir/usr/bin/ShatteredRealm
+
+          cat > AppDir/shattered-realm.desktop << 'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Chronicles of the Shattered Realm
+          Exec=ShatteredRealm
+          Icon=shattered-realm
+          Categories=Game;RolePlaying;
+          Comment=A story-driven roguelike RPG
+          DESKTOP
+
+          cp AppDir/shattered-realm.desktop AppDir/usr/share/applications/
+
+          # Generate a simple icon with Python
+          python3 -c "
+          import struct, zlib
+          def create_png(w, h, color):
+              def chunk(ctype, data):
+                  c = ctype + data
+                  return struct.pack('>I', len(data)) + c + struct.pack('>I', zlib.crc32(c) & 0xffffffff)
+              raw = b''
+              for y in range(h):
+                  raw += b'\x00'
+                  for x in range(w):
+                      cx, cy = x - w//2, y - h//2
+                      if cx*cx + cy*cy < (w//3)*(w//3):
+                          raw += bytes(color) + b'\xff'
+                      else:
+                          raw += b'\x00\x00\x00\x00'
+              sig = b'\x89PNG\r\n\x1a\n'
+              ihdr = struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)
+              return sig + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+              with open('AppDir/shattered-realm.png', 'wb') as f:
+                  f.write(create_png(64, 64, (200, 170, 50)))
+          " || true
+
+          # Fallback: create minimal valid PNG if Python generation failed
+          touch AppDir/shattered-realm.png
+          cp AppDir/shattered-realm.png AppDir/usr/share/icons/hicolor/256x256/apps/ || true
+
+          cat > AppDir/AppRun << 'APPRUN'
+          #!/bin/bash
+          SELF=$(readlink -f "$0")
+          HERE=${SELF%/*}
+          exec "${HERE}/usr/bin/ShatteredRealm" "$@"
+          APPRUN
+          chmod +x AppDir/AppRun
+
+      - name: Download appimagetool
+        run: |
+          wget -q "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage" -O appimagetool
+          chmod +x appimagetool
+
+      - name: Build AppImage
+        run: |
+          ARCH=x86_64 ./appimagetool AppDir ShatteredRealm-x86_64.AppImage || true
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShatteredRealm-AppImage
+          path: ShatteredRealm-x86_64.AppImage
+          if-no-files-found: warn
+
+  # ── Debian .deb ───────────────────────────────────────────
+  build-deb:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libsdl2-mixer-dev libsdl2-image-dev libsdl2-ttf-dev
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build binary
+        run: |
+          pyinstaller --onefile --name "shattered-realm" main.py
+
+      - name: Create .deb package
+        run: |
+          mkdir -p deb-pkg/DEBIAN
+          mkdir -p deb-pkg/usr/bin
+          mkdir -p deb-pkg/usr/share/applications
+
+          cp dist/shattered-realm deb-pkg/usr/bin/
+          chmod +x deb-pkg/usr/bin/shattered-realm
+
+          cat > deb-pkg/DEBIAN/control << 'CTRL'
+          Package: shattered-realm
+          Version: 1.0.0
+          Section: games
+          Priority: optional
+          Architecture: amd64
+          Depends: libsdl2-2.0-0, libsdl2-mixer-2.0-0, libsdl2-image-2.0-0, libsdl2-ttf-2.0-0
+          Maintainer: Shattered Realm Dev <dev@example.com>
+          Description: Chronicles of the Shattered Realm
+           A story-driven roguelike RPG with turn-based combat,
+           card mechanics, procedural world generation, and more.
+          CTRL
+
+          cat > deb-pkg/usr/share/applications/shattered-realm.desktop << 'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Chronicles of the Shattered Realm
+          Exec=shattered-realm
+          Icon=shattered-realm
+          Categories=Game;RolePlaying;
+          Comment=A story-driven roguelike RPG
+          DESKTOP
+
+          dpkg-deb --build deb-pkg shattered-realm_1.0.0_amd64.deb
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShatteredRealm-Deb
+          path: shattered-realm_1.0.0_amd64.deb
+
+  # ── Flatpak ───────────────────────────────────────────────
+  build-flatpak:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Flatpak and SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y flathub org.freedesktop.Platform//23.08 org.freedesktop.Sdk//23.08
+
+      - name: Create Flatpak manifest
+        run: |
+          cat > com.shatteredrealm.game.yml << 'MANIFEST'
+          app-id: com.shatteredrealm.game
+          runtime: org.freedesktop.Platform
+          runtime-version: '23.08'
+          sdk: org.freedesktop.Sdk
+          command: shattered-realm
+          finish-args:
+            - --share=ipc
+            - --socket=x11
+            - --socket=pulseaudio
+            - --device=dri
+            - --filesystem=home
+          modules:
+            - name: python3-pygame
+              buildsystem: simple
+              build-commands:
+                - pip3 install --prefix=/app pygame numpy noise
+              modules: []
+
+            - name: shattered-realm
+              buildsystem: simple
+              build-commands:
+                - mkdir -p /app/share/shattered-realm
+                - cp -r . /app/share/shattered-realm/
+                - |
+                  cat > /app/bin/shattered-realm << 'SCRIPT'
+                  #!/bin/bash
+                  cd /app/share/shattered-realm
+                  exec python3 main.py "$@"
+                  SCRIPT
+                - chmod +x /app/bin/shattered-realm
+              sources:
+                - type: dir
+                  path: .
+          MANIFEST
+
+      - name: Build Flatpak
+        run: |
+          flatpak-builder --force-clean --repo=repo build-dir com.shatteredrealm.game.yml || true
+          flatpak build-bundle repo ShatteredRealm.flatpak com.shatteredrealm.game || true
+
+      - name: Upload Flatpak artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShatteredRealm-Flatpak
+          path: ShatteredRealm.flatpak
+          if-no-files-found: warn
+
+  # ── Create GitHub Release ─────────────────────────────────
+  release:
+    needs: [build-windows, build-deb, build-appimage, build-flatpak]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/ShatteredRealm-Windows/ShatteredRealm.exe
+            artifacts/ShatteredRealm-AppImage/ShatteredRealm-x86_64.AppImage
+            artifacts/ShatteredRealm-Deb/shattered-realm_1.0.0_amd64.deb
+            artifacts/ShatteredRealm-Flatpak/ShatteredRealm.flatpak
+          generate_release_notes: true

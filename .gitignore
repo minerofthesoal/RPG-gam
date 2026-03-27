@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+dist/
+build/
+*.egg-info/
+*.spec
+.eggs/
+*.AppImage
+*.deb
+*.flatpak
+*.exe
+AppDir/
+repo/
+build-dir/
+deb-pkg/
